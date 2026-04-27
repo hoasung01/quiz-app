@@ -83,11 +83,17 @@ Run a specific file:
 bundle exec rspec spec/channels/quiz_channel_spec.rb
 ```
 
-### Frontend
+### Frontend (Vitest)
 
 ```bash
 cd frontend
-npm run lint
+npm test
+```
+
+Run in watch mode during development:
+
+```bash
+npm run test:watch
 ```
 
 ## Project Structure
