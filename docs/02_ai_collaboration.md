@@ -167,7 +167,57 @@ npx vitest run  →  15 tests, 0 failures
 
 ---
 
-### 8. Developer Tooling
+### 8. Multi-Question Quiz with Countdown Timer
+
+**Task:** Extend the quiz from a single hardcoded question to 10 questions with a 15-second countdown timer per question, automatic question advancement, and a final results screen.
+
+**Interaction:** Raised the gap between the current demo (1 question) and what would make a convincing demo. Asked Claude to implement the simplest approach that covers question sequencing, a per-question timer, and an end-of-quiz state.
+
+**AI output:**
+
+Backend:
+- `seeds.rb` — 10 English vocabulary questions replacing the single seed
+- `LeaderboardService` — 5 new methods: `current_question_index`, `advance_question`, `reset_answered`, `acquire_advance_lock`, `release_advance_lock`
+- `QuizChannel#next_question` — new action using a Redis `SET NX EX` distributed lock so only the first client to call it advances the question (prevents duplicate advancement when multiple clients' timers fire simultaneously)
+- `broadcast_question` — now includes `question_number`, `total`, and `time_limit` in the payload
+
+Frontend:
+- Client-side countdown timer using `setInterval` inside a `useEffect` keyed on the question object (resets automatically when a new question arrives)
+- Timer color changes: green → yellow (≤10s) → red (≤5s)
+- "Question X / 10" progress indicator
+- Answer buttons disabled after submitting or when time runs out
+- `quiz_end` message type → shows a final results screen instead of the question panel
+
+**Design decision — client-side timer vs. server-side:**
+Server-side timers (background threads, scheduled jobs) add significant complexity in Rails. Since all clients receive the same `time_limit` at the same time and the Redis lock prevents double-advancement, a client-side countdown achieves the same result with no threading. This is an intentional simplicity trade-off.
+
+**Verification:**
+
+1. **Manual test:** Ran `make dev`, joined with two browser tabs as different users, answered questions, and confirmed:
+   - Both tabs advanced to the next question at the same time
+   - Leaderboard updated in real-time across tabs
+   - Final results screen appeared after question 10
+
+2. **Timer deduplication:** Opened two tabs — both called `next_question` when the timer hit 0. Confirmed in Rails logs that only one advancement happened (Redis lock working correctly).
+
+3. **Tests updated and passing:**
+```
+bundle exec rspec   →  44 examples, 0 failures
+npx vitest run      →  23 tests, 0 failures
+```
+
+New test cases added:
+- `next_question` broadcasts next question and resets answered set
+- `next_question` broadcasts `quiz_end` after the last question
+- Lock not acquired → no advancement (idempotency)
+- Frontend: countdown decrements each second
+- Frontend: `next_question` called exactly once when timer expires
+- Frontend: answer buttons disabled after submitting
+- Frontend: quiz end screen appears on `quiz_end` message
+
+---
+
+### 9. Developer Tooling
 
 **Task:** Simplify local development workflow.
 
