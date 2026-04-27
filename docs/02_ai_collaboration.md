@@ -143,7 +143,31 @@ Key design decisions in the test suite:
 
 ---
 
-### 7. Developer Tooling
+### 7. UX Fix — Invalid Quiz Code Handling
+
+**Task:** Fix a UX bug where entering an invalid quiz code left the button stuck on "Connecting..." indefinitely with no feedback.
+
+**Interaction:** Described the symptom — user enters a wrong quiz code, the button becomes disabled and never recovers. Asked Claude to diagnose and fix.
+
+**AI output:** Identified the root cause: ActionCable's `rejected()` callback was never handled. When the backend calls `reject` in `QuizChannel#subscribed`, ActionCable fires `rejected()` on the client — but the original code only defined `connected()`, `disconnected()`, and `received()`. Added:
+- `rejected()` handler: resets `loading` to `false`, sets a `joinError` message, clears both refs
+- `joinError` state: renders an inline error below the button instead of an `alert()`
+- `disabled:opacity-60` on the button so the disabled state is visually obvious
+
+**Verification:**
+- Tested manually by entering `QUIZ999` (non-existent code) → button returned to "JOIN QUIZ" with error message shown inline
+- Tested with valid code `QUIZ123` → still joins normally, no regression
+- Added a new test case to `App.test.tsx` capturing the `rejectedCallback` and asserting the error message appears and the button is re-enabled
+
+```
+npx vitest run  →  15 tests, 0 failures
+```
+
+**Lesson:** The initial implementation only handled the happy path. A real user testing the join flow immediately revealed the gap — the `rejected()` callback is documented in ActionCable but easy to overlook when scaffolding the subscription.
+
+---
+
+### 8. Developer Tooling
 
 **Task:** Simplify local development workflow.
 
