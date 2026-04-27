@@ -217,7 +217,54 @@ New test cases added:
 
 ---
 
-### 9. Developer Tooling
+### 9. Bug Fix — Timer Not Starting After Join
+
+**Task:** Fix a bug where the countdown timer was not running after joining the quiz, despite the question being displayed correctly.
+
+**Interaction:** Reported the symptom — joined the quiz, question appeared, but the timer stayed frozen. Asked Claude to diagnose.
+
+**AI output:** Identified a race condition in how ActionCable delivers messages to the client:
+
+ActionCable uses two separate delivery paths:
+- `confirm_subscription` — sent directly over the WebSocket connection → triggers `connected()` on the client
+- `broadcast` — goes through Redis pub/sub, then re-delivered to the subscriber → triggers `received()` on the client
+
+Because Redis pub/sub delivery can complete before the `confirm_subscription` round-trip finishes, `received()` fires **before** `connected()` in practice. The original `useEffect` guarded on both `question` and `isJoined`:
+
+```tsx
+// Bug: isJoined is still false when received() fires first
+useEffect(() => {
+  if (!isJoined || !question) return;  // returns early — timer never starts
+  ...
+}, [question]);
+```
+
+Flow that broke it:
+1. Server runs `subscribed` → broadcasts question via Redis → broadcasts confirm_subscription
+2. Client receives question via Redis → `received()` fires → `setQuestion(q)` → `useEffect` runs → `isJoined` is still `false` → **returns early**
+3. Client receives confirm_subscription → `connected()` fires → `setIsJoined(true)` → `useEffect` does **not** re-run (because `question` didn't change and `isJoined` is not in the dep array)
+4. Timer never starts
+
+**Fix:** Remove the `isJoined` guard from the `useEffect`. The `question` state is only ever set by `received()`, which can only fire when a WebSocket connection exists — making the `isJoined` check redundant and harmful:
+
+```tsx
+// Fix: question alone is sufficient as the guard
+useEffect(() => {
+  if (!question) return;
+  ...
+}, [question]);
+```
+
+**Verification:**
+- Joined the quiz manually → timer counted down from 15 correctly
+- Confirmed the fix is safe: `question` is reset to `null` on disconnect, so the timer cannot run without an active connection
+- All 23 frontend tests still pass — no regression
+
+**Lesson:** This bug is a classic example of assuming a predictable message ordering in an async system. The code logic was correct in isolation but broke under the actual delivery semantics of ActionCable + Redis. The only way to catch it was to run the app and observe the behavior — no static analysis or unit test would have caught it.
+
+---
+
+### 10. Developer Tooling
 
 **Task:** Simplify local development workflow.
 
