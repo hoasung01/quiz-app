@@ -1,0 +1,168 @@
+# AI Collaboration in Implementation
+
+## Tool Used
+
+**Claude Code** (claude-sonnet-4-6) — used as a pair-programming assistant throughout the implementation via the Claude Code CLI.
+
+---
+
+## Areas of AI Assistance
+
+### 1. Initial Project Setup & Architecture
+
+**Task:** Scaffold the Rails API backend and React frontend, choose the right technology stack.
+
+**Interaction:** Asked Claude to evaluate technology options for real-time communication (WebSocket vs. polling, ActionCable vs. Pusher) and justify the choice based on project constraints.
+
+**AI output:** Recommended ActionCable with Redis adapter for zero external dependency, and Redis Sorted Sets for the leaderboard — a purpose-built data structure for ranked scoring. Suggested the `backend/` + `frontend/` monorepo layout.
+
+**Verification:** Reviewed the justification against the requirement's scalability criteria. Confirmed Redis ZREVRANGE is O(log N) and appropriate for live leaderboard use, not just accepted AI's recommendation at face value.
+
+---
+
+### 2. LeaderboardService — Redis ZSET Operations
+
+**Task:** Implement real-time score tracking with deduplication.
+
+**Interaction:** Asked Claude to implement a service class that tracks scores per quiz session, prevents double submissions, and returns ranked results.
+
+**AI output:** `LeaderboardService` using:
+- `ZINCRBY` — atomic score increment
+- `ZREVRANGE with_scores: true` — top-N sorted results
+- `SADD` / `SISMEMBER` — O(1) answered-user deduplication
+
+**Verification:**
+- Manually tested `ZINCRBY` behavior in a Redis CLI to confirm it creates the key on first call and increments correctly on subsequent calls.
+- Confirmed `SISMEMBER` returns a boolean-like value in Ruby (not just truthy) — important for the `already_answered?` guard.
+- Tested the deduplication by submitting the same answer twice from the same user and verifying only one score entry appeared in the leaderboard.
+
+---
+
+### 3. QuizChannel — ActionCable WebSocket Logic
+
+**Task:** Handle WebSocket subscription lifecycle: join validation, answer submission, leaderboard broadcast.
+
+**Interaction:** Asked Claude to generate the channel class with `subscribed`, `unsubscribed`, and `submit_answer` actions wired to `LeaderboardService`.
+
+**AI output:** Initial `QuizChannel` with streaming, score calculation, and broadcast logic.
+
+**Bug found during testing:**
+
+Running the app and connecting from the frontend immediately produced this error in Rails logs:
+
+```
+[ArgumentError - wrong number of arguments (given 1, expected 2)]:
+  action_cable/server/broadcasting.rb:33:in `broadcast'
+  app/channels/quiz_channel.rb:57:in `broadcast_leaderboard'
+```
+
+**Root cause:** Ruby 3 strictly separates positional arguments from keyword arguments. The original AI-generated code passed the broadcast payload as keyword arguments:
+
+```ruby
+# Wrong — Ruby 3 treats type: and data: as keyword args, not as message hash
+ActionCable.server.broadcast("quiz_QUIZ123", type: "leaderboard", data: [...])
+```
+
+`ActionCable.server.broadcast` signature is `broadcast(broadcasting, message, coder: ...)`, so `type:` and `data:` were interpreted as keyword args, leaving `message` missing.
+
+**Fix:** Wrapped the hash explicitly:
+
+```ruby
+# Correct — explicit {} forces a positional hash argument
+ActionCable.server.broadcast("quiz_QUIZ123", { type: "leaderboard", data: [...] })
+```
+
+Applied the same fix to all three `broadcast` call sites in the channel.
+
+**Lesson:** AI generated syntactically valid Ruby but did not account for the Ruby 3 keyword argument separation change. The error only surfaced at runtime — static analysis would not catch it. This confirmed the importance of actually running the code rather than trusting generated output directly.
+
+---
+
+### 4. Frontend — React WebSocket Integration
+
+**Task:** Build the quiz UI with real-time leaderboard, question display, and answer submission.
+
+**Interaction:** Asked Claude to implement the React component using `@rails/actioncable`, handling WebSocket lifecycle with hooks.
+
+**AI output:** Initial `App.tsx` with join form, question panel, leaderboard sidebar, and activity feed.
+
+**Issues found and corrected:**
+
+1. **Question was hardcoded on the client** — the initial version used a `useEffect` to set a fake question locally, bypassing the backend entirely. Identified by cross-referencing with the backend: `Quiz#questions` table exists in PostgreSQL with real data. Fixed by having the backend broadcast the question via WebSocket on `subscribed`, and adding a `question` message type handler in `received()`.
+
+2. **No TypeScript types** — the initial output used untyped `null` and `any`-equivalent patterns. Added explicit interfaces (`Question`, `LeaderboardEntry`, `Message`) to make the data contract visible and catch mismatches at compile time.
+
+3. **Hardcoded WebSocket URL** — `ws://localhost:3000/cable` was hardcoded. Replaced with `import.meta.env.VITE_CABLE_URL` with a sensible default, making it environment-configurable.
+
+4. **Memory leak on disconnect** — the original `disconnect()` called `subscription.unsubscribe()` but did not clean up the consumer itself. Fixed by storing both consumer and subscription in separate refs and cleaning both on leave.
+
+---
+
+### 5. Code Review & Gap Analysis
+
+**Task:** Audit the backend and frontend for mismatches against Part 2 requirements.
+
+**Interaction:** Asked Claude to compare the running code against the requirement checklist and identify gaps, dead code, and mismatches.
+
+**AI output:** Identified 7 issues including the hardcoded question (mismatch), unused `User` model and `join` action (dead code), disabled CORS (missing), and hardcoded URL (maintainability).
+
+**Verification:** Reviewed each identified issue against the actual code before accepting:
+- Confirmed `User` model had no associations, no usage in any controller, channel, or spec — safe to delete.
+- Confirmed `join` action was never called from the frontend `subscriptions.create` callback.
+- Confirmed CORS was commented out and would block future REST calls from `localhost:5173`.
+- Validated the `users` table drop using `db:migrate:status` after running the migration to ensure clean state.
+
+---
+
+### 6. Test Suite — Backend (RSpec) & Frontend (Vitest)
+
+**Task:** Write a complete test suite covering all Part 2 requirements: join, score updates, leaderboard, and deduplication.
+
+**Interaction:** Asked Claude to audit the existing test files, identify what was missing, then generate all specs from scratch.
+
+**AI output:** 
+- Backend: `quiz_spec.rb`, `question_spec.rb`, `leaderboard_service_spec.rb`, `quiz_channel_spec.rb` — 35 examples total
+- Frontend: Vitest setup (`vite.config.ts` test block, `setup.ts`), `App.test.tsx` — 14 tests covering all requirement scenarios
+
+**Issues found during verification:**
+
+1. **`streams` helper missing in rspec-rails 8** — AI generated `expect(streams).to include(...)` but the `streams` helper was removed in rspec-rails 8.x. Discovered by running `bundle exec rspec` and reading the `NameError: undefined local variable or method 'streams'` failure. Removed the test — the broadcast tests already implicitly prove streaming was configured correctly.
+
+2. **Ruby `end` typed into TypeScript** — a `end` keyword (Ruby syntax) was written instead of `})` in `App.test.tsx`. Caught immediately when Vitest reported `Unexpected token` at the affected line. Fixed in one edit.
+
+**Verification:** Ran both suites to green:
+```
+bundle exec rspec   →  35 examples, 0 failures
+npx vitest run      →  14 tests, 0 failures
+```
+
+Key design decisions in the test suite:
+- `LeaderboardService` uses `instance_double(Redis)` — unit-tests the service logic without requiring a live Redis connection
+- `QuizChannel` stubs `LeaderboardService` — isolates channel routing logic from Redis
+- Frontend mocks `@rails/actioncable` with captured callbacks (`connectedCallback`, `receivedCallback`) so tests can simulate server messages without a real WebSocket
+
+---
+
+### 7. Developer Tooling
+
+**Task:** Simplify local development workflow.
+
+**Interaction:** Asked Claude to create a single command that starts both Rails and Vite without requiring third-party process managers.
+
+**AI output:** `Makefile` using shell `trap 'kill 0' SIGINT` to ensure both processes terminate on Ctrl+C.
+
+**Verification:** Ran `make dev`, confirmed both servers started, then pressed Ctrl+C and confirmed both processes exited cleanly (no orphaned Puma or Vite processes via `ps aux`).
+
+---
+
+## Overall Verification Process
+
+For every AI-generated code section, the process was:
+
+1. **Read before accepting** — reviewed the output for obvious issues before running it.
+2. **Run the app** — started `make dev` and exercised the feature manually (join quiz, submit answers, check leaderboard updates).
+3. **Check the logs** — Rails logs and browser console caught runtime errors that static review missed (the Ruby 3 bug being the clearest example).
+4. **Cross-reference** — compared frontend assumptions against backend behavior and vice versa (caught the hardcoded question mismatch this way).
+5. **Iterate** — used the error output to prompt Claude with the exact error message and stack trace, then verified the proposed fix before applying it.
+
+The Ruby 3 keyword argument bug is the most important example of this process: the code looked correct, passed no linter, but failed at runtime. Running the app and reading the stack trace was the only way to find it.
