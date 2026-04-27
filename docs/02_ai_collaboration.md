@@ -264,7 +264,52 @@ useEffect(() => {
 
 ---
 
-### 10. Developer Tooling
+### 10. Bug Fix — "Loading question..." After Replaying Quiz
+
+**Task:** Fix a bug where rejoining the same quiz after it had ended showed "Loading question..." indefinitely instead of starting fresh.
+
+**Interaction:** Reported the symptom — completed the quiz, left, rejoined with the same quiz code, and got stuck on "Loading question...".
+
+**AI output:** Identified the root cause: Redis persists state across sessions. After the quiz ends, `question_index:<code>` in Redis is set to `10` (one past the last question). When a new user subscribes:
+
+1. `subscribed` calls `broadcast_question`
+2. `broadcast_question` reads `current_question_index` → returns `10`
+3. `ordered_questions[10]` is `nil` (only indices 0–9 exist)
+4. `return unless question` → exits without broadcasting anything
+5. Client waits for a question that never arrives → stuck on "Loading question..."
+
+**Fix — two changes:**
+
+1. `LeaderboardService#reset_session` — new method that clears all session keys in one atomic `DEL` call:
+```ruby
+def reset_session
+  with_redis { redis.del(question_index_key, answered_key, advance_lock_key, scores_key) }
+end
+```
+
+2. `QuizChannel#subscribed` — check if the quiz is already finished before broadcasting, and reset if so:
+```ruby
+service = LeaderboardService.new(@quiz_code)
+service.reset_session if service.current_question_index >= ordered_questions.length
+```
+
+The first user to rejoin after quiz end resets all state (scores, answered set, question index, lock), and the quiz starts fresh from question 1 for everyone.
+
+**Verification:**
+- Played through all 10 questions → saw "Quiz Ended!" screen
+- Left and rejoined with the same quiz code → question 1 appeared and timer started correctly
+- Confirmed leaderboard was also cleared (fresh scores for the new session)
+- Added 2 new specs: one asserting `reset_session` is called when index >= total, one asserting the first question is broadcast after reset
+
+```
+bundle exec rspec  →  52 examples, 0 failures
+```
+
+**Lesson:** Stateful systems using external stores (Redis) need explicit lifecycle management. The quiz had a clear "start" (first subscribe) but no "end cleanup". The bug only appeared during end-to-end manual testing — no unit test covered the full session lifecycle across two joins.
+
+---
+
+### 11. Developer Tooling
 
 **Task:** Simplify local development workflow.
 
